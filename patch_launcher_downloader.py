@@ -13,7 +13,7 @@ import atexit
 def download_task(url: str, dst: Path):
     import time
 
-    time.sleep(10)
+    time.sleep(5)
 
     urllib.request.urlretrieve(url, dst)
 

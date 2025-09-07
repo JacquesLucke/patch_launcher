@@ -7,7 +7,7 @@ import json
 import os
 import signal
 import time
-
+import typing
 import bpy
 import sys
 import tempfile
@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 addon_identifier = __package__ if __package__ else "patch_launcher"
 addon_path = Path(__file__).parent
+path_list_name = "patch_list.json"
 
 
 def get_addon_preferences() -> PatchLauncherAddonPreferences:
@@ -64,10 +65,10 @@ class USERPREF_PT_patch_launcher(bpy.types.Panel):
             return
 
         layout.operator("patch_launcher.sync_patch_list")
-        background_tasks.sync()
+        background_task_manager.sync()
 
         col = layout.column()
-        for task in background_tasks.ongoing_tasks:
+        for task in background_task_manager.ongoing_tasks:
             row = col.row()
             row.label(text=task.name)
             row.label(text=task.status)
@@ -76,9 +77,17 @@ class USERPREF_PT_patch_launcher(bpy.types.Panel):
                     "patch_launcher.cancel_task", text="Cancel", icon="CANCEL"
                 ).pid = task.pid
 
-        if len(background_tasks.ongoing_tasks) > 0:
+        has_ongoing_task = len(background_task_manager.ongoing_tasks) > 0
+        if has_ongoing_task:
             region = context.region
             bpy.app.timers.register(lambda: region.tag_redraw(), first_interval=0.1)
+            return
+
+        patch_list_manager.sync_from_disk()
+        col = layout.column()
+        for patch in patch_list_manager.patches:
+            row = col.row()
+            row.label(text=patch.url)
 
 
 class PatchLauncherAddonPreferences(bpy.types.AddonPreferences):
@@ -106,7 +115,7 @@ class PATCH_LAUNCHER_OT_sync_patch_list(bpy.types.Operator):
     def execute(self, context):
         download(
             "https://builder.blender.org/download/patch/?format=json&v=1",
-            get_main_directory() / "patch_list.json",
+            get_main_directory() / path_list_name,
         )
         context.region.tag_redraw()
         return {"FINISHED"}
@@ -177,8 +186,68 @@ class BackgroundTaskManager:
         return path
 
 
+class PatchListEntry(typing.TypedDict):
+    url: str
+    app: str
+    version: str
+    risk_id: str
+    branch: str
+    patch: str
+    hash: str
+    platform: str
+    architecture: str
+    bitness: int
+    file_mtime: int
+    file_name: str
+    file_extension: str
+    release_cycle: str
+
+
+@dataclass
+class Patch:
+    url: str
+
+
+class PatchListManager:
+    def __init__(self):
+        self.patches = []
+        self.mtime = 0
+
+    def sync_from_disk(self):
+        old_patches = self.patches
+        self.patches = []
+        try:
+            main_directory = get_main_directory()
+        except RuntimeError:
+            return
+
+        patch_list_path = main_directory / path_list_name
+        try:
+            stat = patch_list_path.stat()
+        except FileNotFoundError:
+            return
+        if stat.st_mtime == self.mtime:
+            self.patches = old_patches
+            return
+        with open(patch_list_path) as f:
+            raw_data = f.read()
+        entries: list[PatchListEntry] = json.loads(raw_data)
+        filter_platform = "linux"
+        filter_architecture = "x86_64"
+        filter_extension = "xz"
+        for entry in entries:
+            if entry["platform"] != filter_platform:
+                continue
+            if entry["architecture"] != filter_architecture:
+                continue
+            if entry["file_extension"] != filter_extension:
+                continue
+            self.patches.append(Patch(entry["url"]))
+        self.mtime = stat.st_mtime
+
+
 def download(url: str, dst: Path):
-    report_file = background_tasks.get_report_file_path(dst.name)
+    report_file = background_task_manager.get_report_file_path(dst.name)
     subprocess.Popen(
         [
             sys.executable,
@@ -195,7 +264,8 @@ def download(url: str, dst: Path):
     )
 
 
-background_tasks = BackgroundTaskManager()
+background_task_manager = BackgroundTaskManager()
+patch_list_manager = PatchListManager()
 
 classes = [
     PatchLauncherAddonPreferences,
