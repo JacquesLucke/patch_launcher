@@ -2,25 +2,73 @@
 #
 # SPDX-License-Identifier: GPL-5.0-or-later
 
+from __future__ import annotations
+import json
+
 import bpy
+import sys
+import tempfile
+import subprocess
+import glob
+import uuid
+from pathlib import Path
+from dataclasses import dataclass
 
 addon_identifier = __package__ if __package__ else "patch_launcher"
+addon_path = Path(__file__).parent
+
+
+def get_addon_preferences() -> PatchLauncherAddonPreferences:
+    preferences = bpy.context.preferences
+    if preferences is None:
+        raise RuntimeError("No preferences found")
+    addon = preferences.addons.get(addon_identifier, None)
+    if addon is None:
+        raise RuntimeError(f"Addon preferences not found: {addon_identifier}")
+    addon_prefs = addon.preferences
+    if not isinstance(addon_prefs, PatchLauncherAddonPreferences):
+        raise RuntimeError(
+            f"Addon preferences is not of type {PatchLauncherAddonPreferences}: {addon}"
+        )
+    return addon_prefs
+
+
+def get_main_directory() -> Path:
+    # TODO: get from addon_prefs
+    return Path("/home/jacques/blender/patch_launcher_cache")
+    addon_prefs = get_addon_preferences()
+    if addon_prefs.directory == "":
+        raise RuntimeError("No directory set")
+    return Path(addon_prefs.directory)
+
 
 class USERPREF_PT_patch_launcher(bpy.types.Panel):
     bl_label = "Patch Launcher"
-    bl_space_type = 'PREFERENCES'
-    bl_region_type = 'WINDOW'
+    bl_space_type = "PREFERENCES"
+    bl_region_type = "WINDOW"
     bl_context = "experimental"
 
     def draw(self, context):
         layout = self.layout
-        preferences = context.preferences
-        if layout is None or preferences is None:
+        if layout is None:
             return
-        addon_prefs = preferences.addons[addon_identifier].preferences
-        if addon_prefs is None:
-            return
+        addon_prefs = get_addon_preferences()
         layout.prop(addon_prefs, "directory")
+        try:
+            directory = get_main_directory()
+        except RuntimeError:
+            layout.label(text="A directory must be set.")
+            return
+
+        layout.operator("patch_launcher.sync_patch_list")
+        background_tasks.sync()
+
+        for task in background_tasks.ongoing_tasks:
+            layout.label(text=task.name + ": " + task.status)
+
+        if len(background_tasks.ongoing_tasks) > 0:
+            region = context.region
+            bpy.app.timers.register(lambda: region.tag_redraw(), first_interval=0.1)
 
 
 class PatchLauncherAddonPreferences(bpy.types.AddonPreferences):
@@ -33,9 +81,101 @@ class PatchLauncherAddonPreferences(bpy.types.AddonPreferences):
     )
 
 
+class PATCH_LAUNCHER_OT_sync_patch_list(bpy.types.Operator):
+    bl_idname = "patch_launcher.sync_patch_list"
+    bl_label = "Sync Patch List"
+
+    @classmethod
+    def poll(cls, context):
+        try:
+            get_main_directory()
+            return True
+        except RuntimeError:
+            return False
+
+    def execute(self, context) -> set[str]:
+        download(
+            "https://builder.blender.org/download/patch/?format=json&v=1",
+            get_main_directory() / "patch_list.json",
+        )
+        context.region.tag_redraw()
+        return {"FINISHED"}
+
+
+@dataclass
+class BackgroundTask:
+    name: str
+    status: str
+
+
+class BackgroundTaskManager:
+    reports_directory_name = "reports"
+    report_file_suffix = ".report.json"
+
+    def __init__(self):
+        self.ongoing_tasks = []
+
+    def sync(self):
+        addon_prefs = get_addon_preferences()
+        self.ongoing_tasks.clear()
+        try:
+            main_directory = get_main_directory()
+        except RuntimeError:
+            return
+
+        reports_dir = main_directory / self.reports_directory_name
+        for report_path in glob.glob(str(reports_dir / "*.report.json")):
+            report_path = Path(report_path)
+            with open(report_path) as f:
+                data = f.read()
+                status = "pending"
+                try:
+                    report = json.loads(data)
+                    status = report.get("status", "pending")
+                except:
+                    ...
+                name = report_path.name[
+                    len(str(uuid.uuid4())) + 1 : -len(self.report_file_suffix)
+                ]
+                self.ongoing_tasks.append(BackgroundTask(name, status))
+
+    def get_report_file_path(self, name: str) -> Path:
+        id = uuid.uuid4()
+        path = (
+            get_main_directory()
+            / self.reports_directory_name
+            / f"{id}-{name}{self.report_file_suffix}"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(json.dumps({"status": "pending"}))
+        return path
+
+
+def download(url: str, dst: Path):
+    report_file = background_tasks.get_report_file_path(dst.name)
+    subprocess.Popen(
+        [
+            sys.executable,
+            addon_path / "patch_launcher_downloader.py",
+            url,
+            dst,
+            report_file,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+        creationflags=subprocess.DETACHED_PROCESS if sys.platform == "win32" else 0,
+    )
+
+
+background_tasks = BackgroundTaskManager()
+
 classes = [
     PatchLauncherAddonPreferences,
     USERPREF_PT_patch_launcher,
+    PATCH_LAUNCHER_OT_sync_patch_list,
 ]
 
 
