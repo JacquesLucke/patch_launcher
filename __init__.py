@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 import json
+import os
+import signal
+import time
 
 import bpy
 import sys
@@ -55,7 +58,7 @@ class USERPREF_PT_patch_launcher(bpy.types.Panel):
         addon_prefs = get_addon_preferences()
         layout.prop(addon_prefs, "directory")
         try:
-            directory = get_main_directory()
+            get_main_directory()
         except RuntimeError:
             layout.label(text="A directory must be set.")
             return
@@ -63,8 +66,15 @@ class USERPREF_PT_patch_launcher(bpy.types.Panel):
         layout.operator("patch_launcher.sync_patch_list")
         background_tasks.sync()
 
+        col = layout.column()
         for task in background_tasks.ongoing_tasks:
-            layout.label(text=task.name + ": " + task.status)
+            row = col.row()
+            row.label(text=task.name)
+            row.label(text=task.status)
+            if task.pid is not None:
+                row.operator(
+                    "patch_launcher.cancel_task", text="Cancel", icon="CANCEL"
+                ).pid = task.pid
 
         if len(background_tasks.ongoing_tasks) > 0:
             region = context.region
@@ -93,7 +103,7 @@ class PATCH_LAUNCHER_OT_sync_patch_list(bpy.types.Operator):
         except RuntimeError:
             return False
 
-    def execute(self, context) -> set[str]:
+    def execute(self, context):
         download(
             "https://builder.blender.org/download/patch/?format=json&v=1",
             get_main_directory() / "patch_list.json",
@@ -102,10 +112,22 @@ class PATCH_LAUNCHER_OT_sync_patch_list(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class PATCH_LAUNCHER_OT_cancel_task(bpy.types.Operator):
+    bl_idname = "patch_launcher.cancel_task"
+    bl_label = "Cancel Task"
+
+    pid: bpy.props.IntProperty()
+
+    def execute(self, context):
+        os.kill(self.pid, signal.SIGTERM)
+        return {"FINISHED"}
+
+
 @dataclass
 class BackgroundTask:
     name: str
     status: str
+    pid: int | None
 
 
 class BackgroundTaskManager:
@@ -116,7 +138,6 @@ class BackgroundTaskManager:
         self.ongoing_tasks = []
 
     def sync(self):
-        addon_prefs = get_addon_preferences()
         self.ongoing_tasks.clear()
         try:
             main_directory = get_main_directory()
@@ -129,15 +150,19 @@ class BackgroundTaskManager:
             with open(report_path) as f:
                 data = f.read()
                 status = "pending"
+                pid = None
                 try:
                     report = json.loads(data)
                     status = report.get("status", "pending")
+                    pid = report.get("pid", None)
+                    if pid is not None:
+                        pid = int(pid)
                 except:
                     ...
                 name = report_path.name[
                     len(str(uuid.uuid4())) + 1 : -len(self.report_file_suffix)
                 ]
-                self.ongoing_tasks.append(BackgroundTask(name, status))
+                self.ongoing_tasks.append(BackgroundTask(name, status, pid))
 
     def get_report_file_path(self, name: str) -> Path:
         id = uuid.uuid4()
@@ -176,6 +201,7 @@ classes = [
     PatchLauncherAddonPreferences,
     USERPREF_PT_patch_launcher,
     PATCH_LAUNCHER_OT_sync_patch_list,
+    PATCH_LAUNCHER_OT_cancel_task,
 ]
 
 
